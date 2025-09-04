@@ -1,0 +1,253 @@
+#attentionmap_test
+#原版
+import os
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torchvision import datasets, transforms
+from timm import create_model
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+from loss_utils import compute_patch_infonce_loss  # <-- 新增引入
+
+# 设置路径
+data_dir = '/home/chaojin/timm_swin/tiny-imagenet-200'
+train_dir = os.path.join(data_dir, 'train')
+val_dir = os.path.join(data_dir, 'val-split')
+
+# 参数设置
+batch_size = 256
+num_workers = 4
+epochs = 50
+lr = 3e-4
+num_classes = 200
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# 图像预处理
+transform_train = transforms.Compose([
+    transforms.RandomResizedCrop(256),
+    transforms.RandomHorizontalFlip(),
+    transforms.ToTensor(),
+    transforms.Normalize([0.5]*3, [0.5]*3),
+])
+transform_val = transforms.Compose([
+    transforms.Resize((256, 256)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.5]*3, [0.5]*3),
+])
+
+# 加载数据
+train_dataset = datasets.ImageFolder(train_dir, transform=transform_train)
+val_dataset = datasets.ImageFolder(val_dir, transform=transform_val)
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, drop_last=True)
+val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, drop_last=True)
+
+# 模型加载
+
+# 用于保存 transformer 层输出
+layer_outputs = {}
+
+# 用于保存所有层的名字和输出尺寸
+layer_names = []
+layer_dims = {}
+
+def get_layer_output_hook(name):
+    def hook(module, input, output):
+        layer_outputs[name] = output
+        # 记录输出尺寸
+        layer_dims[name] = output.shape
+    return hook
+
+model = create_model('swinv2_tiny_window8_256', pretrained=True, num_classes=num_classes)
+
+model = create_model('swinv2_tiny_window8_256', pretrained=True, num_classes=num_classes)
+model = nn.DataParallel(model)
+model = model.to(device)
+
+# 注册 Swin Transformer 的所有 stage 输出（假设 timm SwinV2 有 layers 属性）
+num_layers = len(model.module.layers)
+for i in range(num_layers):
+    lname = f'layer_{i}'
+    layer_names.append(lname)
+    model.module.layers[i].register_forward_hook(get_layer_output_hook(lname))
+
+# 注册最后一个 PatchMerging 层的 hook，保存 merging 前后特征
+merging_in = {}
+merging_out = {}
+def get_merging_hook(name):
+    def hook(module, input, output):
+        merging_in[name] = input[0].detach()  # [B, H*W, C]
+        merging_out[name] = output.detach()   # [B, H'*W', C']
+    return hook
+
+# timm SwinV2 每个 stage 末尾有 patch_merging 层
+last_merging = model.module.layers[-1].downsample
+last_merging.register_forward_hook(get_merging_hook('last_merging'))
+
+# 损失函数与优化器
+criterion = nn.CrossEntropyLoss()
+optimizer = optim.AdamW(model.parameters(), lr=lr)
+# 将所有 PatchProjector 层参数加入 optimizer（只加一次）
+
+# 按 device 分组收集所有 PatchProjector 层参数
+def get_all_projector_params_by_device():
+    device_param_dict = {}
+    for proj in projectors.values():
+        for p in proj.parameters():
+            dev = p.device
+            if dev not in device_param_dict:
+                device_param_dict[dev] = []
+            device_param_dict[dev].append(p)
+    return device_param_dict
+
+projector_params_added = False
+
+# 验证函数
+def evaluate(model, dataloader):
+    model.eval()
+    correct, total = 0, 0
+    with torch.no_grad():
+        for x, y in dataloader:
+            x, y = x.to(device), y.to(device)
+            outputs = model(x)
+            preds = outputs.argmax(dim=1)
+            correct += (preds == y).sum().item()
+            total += y.size(0)
+    return correct / total
+
+# 主训练循环
+
+best_acc = 0.0
+
+# 展平 SwinV2 层输出 [B, H, W, C] -> [B, H*W, C]
+
+def flatten_patch(x):
+    B, H, W, C = x.shape
+    return x.reshape(B, H * W, C)
+
+# Projection 层，自动对齐维度
+class PatchProjector(nn.Module):
+    def __init__(self, in_dim, out_dim):
+        super().__init__()
+        self.proj = nn.Linear(in_dim, out_dim)
+    def forward(self, x):
+        # x: [B, N, in_dim] -> [B, N, out_dim]
+        B, N, _ = x.shape
+        x = x.view(B*N, -1)
+        x = self.proj(x)
+        return x.view(B, N, -1)
+
+# 选择要对比的层（默认第一层和最后一层）
+compare_layer_i = 0
+compare_layer_j = num_layers - 1
+
+# 记录 projection 层
+projectors = {}
+
+# 记录已加入 optimizer 的 projector 名字
+projector_optim_added = set()
+def get_projector(in_dim, out_dim, name, dev):
+    global optimizer
+    main_dev = device  # 强制所有 projector 在主 device 上
+    if name not in projectors:
+        proj = PatchProjector(in_dim, out_dim).to(main_dev)
+        projectors[name] = proj
+        if name not in projector_optim_added:
+            optimizer.add_param_group({'params': list(proj.parameters())})
+            projector_optim_added.add(name)
+    else:
+        projectors[name] = projectors[name].to(main_dev)
+    return projectors[name]
+
+for epoch in range(epochs):
+
+    model.train()  # 设置为训练模式
+    loop = tqdm(train_loader, desc=f'Epoch {epoch+1}/{epochs}')
+    running_loss = 0.0
+    running_infonce_loss = 0.0
+
+    # 打印所有层的输出尺寸，方便调试和选择对比层
+    print("[Layer Output Shapes]")
+    for lname in layer_names:
+        if lname in layer_dims:
+            print(f"{lname}: {layer_dims[lname]}")
+    print(f"当前对比层: {layer_names[compare_layer_i]} 和 {layer_names[compare_layer_j]}")
+
+    for images, labels in loop:
+        images, labels = images.to(device), labels.to(device)  # 数据迁移到GPU
+        optimizer.zero_grad()  # 梯度清零
+        layer_outputs.clear()  # 清空 transformer 层 hook 输出
+        merging_in.clear()     # 清空 merging hook 输入
+        merging_out.clear()    # 清空 merging hook 输出
+        outputs = model(images)  # 前向传播，自动触发hook，保存各层输出
+
+        # 获取最后一个 PatchMerging 层的输入输出，做空间对齐loss
+        try:
+            low_feat = merging_in['last_merging']   # PatchMerging前的低层特征 [B, N_low, C]
+            high_feat = merging_out['last_merging'] # PatchMerging后的高层特征 [B, N_high, C]
+            # 保证特征为 [B, N, D] 形状
+            def to_bnd(x):
+                if x.dim() == 4:
+                    B, H, W, C = x.shape
+                    return x.view(B, H*W, C)
+                elif x.dim() == 3:
+                    return x
+                elif x.dim() == 2:
+                    N, D = x.shape
+                    return x.unsqueeze(0)  # [1, N, D]
+                else:
+                    raise ValueError(f"Unknown shape: {x.shape}")
+            low_feat = to_bnd(low_feat)
+            high_feat = to_bnd(high_feat)
+            # 自动 projector 对齐维度（如低高层特征维度不同则映射到同一维度）
+            dim_low = low_feat.shape[-1]
+            dim_high = high_feat.shape[-1]
+            if dim_low != dim_high:
+                out_dim = max(dim_low, dim_high)
+                projector_low = get_projector(dim_low, out_dim, 'proj_low', device)
+                projector_high = get_projector(dim_high, out_dim, 'proj_high', device)
+                low_feat = projector_low(low_feat.to(device))
+                high_feat = projector_high(high_feat.to(device))
+            else:
+                low_feat = low_feat.to(device)
+                high_feat = high_feat.to(device)
+            # PatchMerging聚合：每N_high个高层patch对应ratio个低层patch，做平均聚合
+            B, N_low, D = low_feat.shape
+            B2, N_high, D2 = high_feat.shape
+            assert B == B2 and D == D2, f"Batch or dim mismatch: {low_feat.shape}, {high_feat.shape}"
+            ratio = N_low // N_high
+            if N_low % N_high != 0:
+                raise ValueError(f"N_low {N_low} not divisible by N_high {N_high}")
+            low_feat_agg = low_feat.view(B, N_high, ratio, D).mean(dim=2)  # [B, N_high, D]
+            # 打印聚合后特征和高层特征的 shape，便于定位 batch/dim mismatch
+            print(f"[Debug] low_feat_agg shape: {low_feat_agg.shape}, high_feat shape: {high_feat.shape}")
+            # 用 InfoNCE loss 计算空间对齐loss（自定义实现）
+            attnmap_loss = compute_patch_infonce_loss([low_feat_agg, high_feat], 0, 1)
+        except Exception as e:
+            print(f"[AttnMap] Failed to compute at epoch {epoch+1}: {e}")
+            attnmap_loss = 0.0
+
+        loss = criterion(outputs, labels)  # 交叉熵主分类loss
+        if isinstance(attnmap_loss, torch.Tensor):
+            attnmap_loss = attnmap_loss.to(loss.device)
+            total_loss = loss + 0.01 * attnmap_loss  # 总loss=主loss+空间对齐loss
+        else:
+            total_loss = loss
+
+        total_loss.backward()  # 反向传播
+        optimizer.step()       # 优化器更新参数
+
+        running_loss += loss.item()  # 累加主loss
+        if isinstance(attnmap_loss, torch.Tensor):
+            running_infonce_loss += attnmap_loss.item()  # 累加空间对齐loss
+        # tqdm进度条显示当前平均loss
+        loop.set_postfix(loss=running_loss / (loop.n + 1e-8), attnmap=attnmap_loss.item() if isinstance(attnmap_loss, torch.Tensor) else attnmap_loss)
+
+    # 每个epoch结束后做一次验证集评估
+    val_acc = evaluate(model, val_loader)
+    print(f"Epoch {epoch+1} Validation Accuracy: {val_acc:.4f}")
+    # 保存最优模型
+    if val_acc > best_acc:
+        best_acc = val_acc
+        torch.save(model.state_dict(), 'best_swinv2_tiny_imagenet.pth')
+        print(f"✅ Saved Best Model (Accuracy: {best_acc:.4f})")

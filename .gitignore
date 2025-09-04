@@ -1,0 +1,8 @@
+tiny-imagenet-200/
+training_results/
+__pycache__/
+*.tar.gz
+*.zip
+*.pth
+data/
+*.pth

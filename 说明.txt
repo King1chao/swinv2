@@ -1,0 +1,8 @@
+这个就是说我这边因为传统的transformer没有什么结构好改的
+所以用timm上面的swinv2直接构建了一个模型my_model
+不加改动的时候用swinv2的脚本是swinv2_add_loss,这个脚本没有成功导入infolosss，这个时候73-75%
+后来就是copliote.py能够加上infoloss了，对比第一层和第三层，把第一层的低维映射到高维，
+copliote_samelayer对比的是同一层的所有patch之间，就是那个论文里面的第一个罚项，准确率在第四层的时候就78.56了
+onecard_visualize.py现在很成熟了，有loss情况准确率86.69，无loss86.5，证明还是有用，而且还没有调整loss的权重，估计还可以提升
+
+
